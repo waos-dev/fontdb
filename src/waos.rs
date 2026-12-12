@@ -4,20 +4,13 @@
 //! metadata without opening any font file. Each face's `Source::Binary` holds a `FontFile`
 //! shared by every face with the same `file_id`, so a font collection is read once, the first
 //! time fontdb asks for its bytes.
-//!
-//! Invariants: nothing is read while listing, and the first read waits synchronously on the
-//! app's thread with `wasdk::block_on` (so no `wasdk::spawn` is used here).
 
 use std::collections::HashMap;
-use std::convert::TryFrom;
 use std::sync::{Arc, OnceLock};
 
 use wasdk::fonts::{self, Slant, Typeface};
-use wasdk::StreamResult;
 
 use crate::{Database, FaceInfo, Language, Source, Stretch, Style, Weight, ID};
-
-const POST_TAG: u32 = u32::from_be_bytes(*b"post");
 
 pub(crate) fn load_system_fonts(db: &mut Database) {
     let mut files: HashMap<u64, Arc<dyn AsRef<[u8]> + Sync + Send>> = HashMap::new();
@@ -36,7 +29,6 @@ fn face_info(
     let index = typeface.index();
     let style = typeface.style();
     let family = typeface.family();
-    let monospaced = is_monospaced(&typeface);
     let file_id = typeface.file_id();
 
     let file = files
@@ -49,12 +41,12 @@ fn face_info(
         source: Source::Binary(file),
         index,
         families: vec![(family, Language::English_UnitedStates)],
-        // WaOS names a face by its family and style, and the name table is not read for it.
+        // WaOS names a face by its family and style without reading OpenType tables up front.
         post_script_name: String::new(),
         style: style_from_slant(style.slant),
         weight: Weight(style.weight),
         stretch: stretch_from_width(style.width),
-        monospaced,
+        monospaced: false,
     }
 }
 
@@ -74,77 +66,18 @@ impl FontFile {
 
 impl AsRef<[u8]> for FontFile {
     fn as_ref(&self) -> &[u8] {
-        self.bytes.get_or_init(|| read_font_file(&self.typeface))
-    }
-}
-
-fn read_font_file(typeface: &Typeface) -> Vec<u8> {
-    let fonts::FontFile {
-        mut data, length, ..
-    } = typeface.open_stream();
-
-    let length = match usize::try_from(length) {
-        Ok(length) => length,
-        Err(_) => {
-            log::warn!(
-                "Failed to read WaOS font '{}' because its length ({}) exceeds addressable memory.",
-                typeface.family(),
-                length
-            );
-            return Vec::new();
-        }
-    };
-
-    let mut bytes = Vec::new();
-    if let Err(err) = bytes.try_reserve_exact(length) {
-        log::warn!(
-            "Failed to reserve {} bytes for WaOS font '{}': {}.",
-            length,
-            typeface.family(),
-            err
-        );
-        return Vec::new();
-    }
-
-    wasdk::block_on(async move {
-        while bytes.len() < length {
-            let (result, read) = data.read(bytes).await;
-            bytes = read;
-            match result {
-                StreamResult::Complete(_) => {}
-                StreamResult::Dropped | StreamResult::Cancelled => {
-                    log::warn!(
-                        "Short read for WaOS font '{}': got {} of {} bytes.",
-                        typeface.family(),
-                        bytes.len(),
-                        length
-                    );
-                    return Vec::new();
-                }
+        self.bytes.get_or_init(|| match self.typeface.read_bytes() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                log::warn!(
+                    "Failed to read WaOS font '{}': {}.",
+                    self.typeface.family(),
+                    err
+                );
+                Vec::new()
             }
-        }
-        if data.next().await.is_some() {
-            log::warn!(
-                "WaOS font '{}' stream ran past its declared {} bytes.",
-                typeface.family(),
-                length
-            );
-            return Vec::new();
-        }
-        bytes
-    })
-}
-
-fn is_monospaced(typeface: &Typeface) -> bool {
-    let post = match typeface.table(POST_TAG) {
-        Some(post) => post,
-        None => return false,
-    };
-    let bytes = match post.get(12..16) {
-        Some(bytes) => bytes,
-        None => return false,
-    };
-    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 0
+        })
+    }
 }
 
 fn style_from_slant(slant: Slant) -> Style {
